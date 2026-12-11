@@ -1,8 +1,5 @@
-Quick install: In the client, install from url: https://raw.githubusercontent.com/efex85/airdcpp-gotify-notifier/main/release/1.0.2/airdcpp-away-gotify-notifier-1.0.2.tgz
+Quick install: In the client, install from url: https://raw.githubusercontent.com/efex85/airdcpp-gotify-notifier/main/release/1.0.0/airdcpp-away-gotify-notifier-1.0.0.tgz
 
-v1.0.2: Added ignore options (ignore bots, ignore mentions x seconds from joining a hub - to avoid getting notifications from welcome messages)
-
-v1.0.1: Added nick mentions to notifier
 
 # airdcpp-away-gotify-notifier
 
@@ -23,6 +20,13 @@ whenever your nick is mentioned in a hub's public chat.
 - When a message arrives from someone else while you're away, it POSTs a
   push message to your Gotify server using the app token you configure.
 - Ignores messages that are just echoes of your own outgoing messages.
+- Lets you configure a **sender/chatroom ignore list** for private messages
+  you never want an away notification for at all — e.g. a hub "OpChat" or
+  log-style channel (some hubs literally call it `-Log-`), which shows up in
+  the UI as a private chat session like any other PM. Matches against the
+  sender's nick, and (for a relayed chatroom, where the shared room identity
+  is reported separately from whoever actually typed the message) the
+  chat/bot identity too — see below.
 
 **Hub mentions (on by default, regardless of away mode):**
 
@@ -40,6 +44,12 @@ whenever your nick is mentioned in a hub's public chat.
   for a short **grace period** right after you (re)join a hub, so a welcome
   message that happens to greet you by name doesn't trigger a notification.
   Both of these are configurable — see below.
+- Lets you configure an **exclude pattern list** (substrings, matched
+  case-insensitively) for other recurring noise that isn't a bot/welcome
+  message — e.g. a hub bot logging failed login attempts, where the log
+  line happens to name your own nick as the (unrelated) user who failed —
+  and a per-hub **rate limit** as a general safety net against any other
+  repeated/spammy message you haven't explicitly excluded.
 - Can be turned off entirely, or restricted to only fire while away (like
   PMs), via settings — see below.
 
@@ -90,6 +100,11 @@ and fill in:
 - **Also notify during idle away mode** — on by default; turn off if you
   only want notifications while *manually* marked away, not when AirDC++
   auto-marks you away due to inactivity
+- **Ignore private messages from/via (one name per line)** — empty by
+  default. Any private message is skipped entirely (no away notification,
+  regardless of what it says) when the sender's nick, or the chat/bot
+  identity it came via, contains one of these substrings (case-insensitive).
+  Add e.g. `-Log-` here to silence a hub's OpChat/log channel.
 - **Include the message text in the notification** — on by default; turn
   off if you don't want message contents leaving your machine towards the
   Gotify server (only the sender's name/hub will be sent instead). Applies
@@ -110,6 +125,19 @@ and fill in:
   flagged as bots (common on NMDC hubs, which don't have an ADC-style bot
   flag at all). Set to `0` to disable this and notify immediately on
   (re)join.
+- **Ignore mentions in messages containing (one pattern per line)** — empty
+  by default. Any hub chat message containing one of these substrings
+  (case-insensitive) never triggers a mention notification, even if your
+  nick appears in it. Useful for a specific known-noisy bot/log line, e.g.
+  `[ FAILED AUTHENTICATION ]` for a hub's failed-login announcements.
+- **Max mention notifications per hub within the time window below** — `0`
+  (disabled/no limit) by default. When set above `0`, caps how many mention
+  notifications can be sent for a single hub within the rolling time window
+  below, regardless of what the messages say — a catch-all safety net for
+  repeated messages you haven't explicitly excluded by pattern.
+- **Mention rate limit time window (minutes)** — `60` by default. The
+  rolling window the setting above counts within, e.g. `60` for "at most N
+  per hour". Only used when the setting above is greater than `0`.
 
 You can right-click the extension in the extensions list and choose **Send
 test Gotify notification** to verify your settings without needing to wait

@@ -323,6 +323,121 @@ async function main() {
   assert.strictEqual(sentNotifications.length, 5, 'mentions right after a reconnect should also be suppressed by the grace period');
   console.log('OK: reconnecting on an existing hub tab also restarts the grace period');
 
+  // 13) A custom exclude pattern suppresses a matching message even though it
+  //     contains our nick, regardless of the other filters - this is the
+  //     general-purpose fix for recurring hub log/bot spam not already
+  //     covered by the bot flag or the post-join grace period (e.g. a hub's
+  //     "failed authentication" log line that happens to name our own nick
+  //     as the (unrelated) user who failed to log in).
+  Object.assign(settingOverrides, {
+    mentions_only_when_away: false,
+    ignore_bot_mentions: false,
+    mention_grace_period_seconds: 0,
+    mention_rate_limit_count: 0,
+    mention_exclude_patterns: ['[ FAILED AUTHENTICATION ]'],
+  });
+  listeners = {};
+  await extension.onStart({
+    system_info: { api_feature_level: 3, cid: 'MYOWNCID000000000000000000000000000000' },
+  });
+
+  await listeners['hubs/hub_message']({
+    text: '[ FAILED AUTHENTICATION ]--> User: [100]Jani | IP: 94.234.83.76 | CID: NXP3HDWYKLBEMJQXR5PPQDGDZVKC5Q6FZNB6WYY',
+    from: { nick: 'AuthBot', cid: 'AUTHBOTCID00000000000000000000000000' },
+  }, 42);
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(sentNotifications.length, 5, 'messages matching an exclude pattern should never notify, even if they contain our nick');
+
+  await listeners['hubs/hub_message']({
+    text: 'Jani, are you around?',
+    from: { nick: 'Bob', cid: 'OTHERCID0000000000000000000000000000000' },
+  }, 42);
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(sentNotifications.length, 6, 'messages not matching any exclude pattern should still notify normally');
+  console.log('OK: exclude-pattern list suppresses matching mentions, other mentions still notify normally');
+
+  // 14) The per-hub mention rate limit caps notifications within a rolling
+  //     time window, as a safety net for repeated messages that weren't
+  //     explicitly excluded by pattern.
+  Object.assign(settingOverrides, {
+    mention_exclude_patterns: [],
+    mention_rate_limit_count: 2,
+    // Real settings UI enforces a minimum of 1 (minute); a fractional value
+    // is used here purely so the test doesn't have to wait a full minute
+    // for the window to roll over.
+    mention_rate_limit_window_minutes: 0.02, // ~1.2 seconds
+  });
+  listeners = {};
+  await extension.onStart({
+    system_info: { api_feature_level: 3, cid: 'MYOWNCID000000000000000000000000000000' },
+  });
+
+  await listeners['hubs/hub_message']({
+    text: 'Jani, message one',
+    from: { nick: 'Bob', cid: 'OTHERCID0000000000000000000000000000000' },
+  }, 42);
+  await listeners['hubs/hub_message']({
+    text: 'Jani, message two',
+    from: { nick: 'Carol', cid: 'CAROLCID0000000000000000000000000000' },
+  }, 42);
+  await listeners['hubs/hub_message']({
+    text: 'Jani, message three',
+    from: { nick: 'Dave', cid: 'DAVECID00000000000000000000000000000' },
+  }, 42);
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(sentNotifications.length, 8, 'only the first 2 mentions within the rate limit window should notify');
+
+  await new Promise(r => setTimeout(r, 1300));
+  await listeners['hubs/hub_message']({
+    text: 'Jani, message four',
+    from: { nick: 'Eve', cid: 'EVECID000000000000000000000000000000' },
+  }, 42);
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(sentNotifications.length, 9, 'mentions after the rate limit window has rolled over should notify again');
+  console.log('OK: per-hub mention rate limit caps notifications within the window, then resets');
+
+  // 15) Private messages from a sender (or hub "chatroom"/bot identity) that
+  //     matches the configured ignore list never trigger an away
+  //     notification, regardless of what the message says - this is the fix
+  //     for noisy hub "OpChat"/log-style channels (e.g. a chat room literally
+  //     named "-Log-") that appear in the UI as a private chat session like
+  //     any other PM.
+  Object.assign(settingOverrides, {
+    ignore_pm_senders: ['-Log-'],
+  });
+  listeners = {};
+  await extension.onStart({
+    system_info: { api_feature_level: 3, cid: 'MYOWNCID000000000000000000000000000000' },
+  });
+
+  // Case A: the bot/room is the direct sender
+  await listeners['private_chat/private_chat_message']({
+    text: 'User Foo kicked by OpBar for sharing fake files',
+    from: { nick: '-Log-', cid: 'LOGBOTCID00000000000000000000000000000' },
+  });
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(sentNotifications.length, 9, 'PMs directly from an ignored sender nick should never notify');
+
+  // Case B: a relayed chatroom message - the actual poster is a normal user,
+  // but the shared chat identity (reported via "to", not "from") is the
+  // ignored "-Log-" room
+  await listeners['private_chat/private_chat_message']({
+    text: 'Some other operator posted this in the room',
+    from: { nick: 'SomeOp', cid: 'SOMEOPCID0000000000000000000000000000' },
+    to: { nick: '-Log-', cid: 'LOGBOTCID00000000000000000000000000000' },
+  });
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(sentNotifications.length, 9, 'relayed chatroom messages (ignored via the "to" field) should never notify either');
+
+  // A genuine PM from someone/something not on the ignore list still notifies
+  await listeners['private_chat/private_chat_message']({
+    text: 'hey, you around?',
+    from: { nick: 'Alice', cid: 'ALICECID0000000000000000000000000000' },
+  });
+  await new Promise(r => setTimeout(r, 100));
+  assert.strictEqual(sentNotifications.length, 10, 'a normal PM not matching the ignore list should still notify');
+  console.log('OK: PM sender/chatroom ignore list suppresses matching messages (by "from" or "to"), other PMs still notify');
+
   server.close();
   console.log('\nAll smoke tests passed.');
 }

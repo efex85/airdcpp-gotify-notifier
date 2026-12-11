@@ -21,6 +21,14 @@
 //       filter out hub welcome-bot messages that greet you by nick right
 //       after joining ("bot" only exists on ADC hubs; the grace period also
 //       covers NMDC hubs, which have no such flag at all).
+//     - A user-configurable exclude-pattern list and a per-hub rate limit
+//       cover other recurring noise (e.g. a hub bot logging failed login
+//       attempts that happen to include your own nick as a substring).
+//     - A hub "chatroom"/relay bot (e.g. an OpChat-style "-Log-" channel)
+//       shows up as a private chat session like any other PM, but the chat
+//       message's "to" field (rather than "from") carries the shared room
+//       identity when the message didn't come directly from a single user -
+//       the PM sender-exclude list checks both fields for this reason.
 // - Gotify push message API:   https://gotify.net/docs/pushmsg
 
 const https = require('https');
@@ -58,6 +66,13 @@ const SettingDefinitions = [
     type: 'boolean',
     default_value: true,
   }, {
+    key: 'ignore_pm_senders',
+    title: 'Ignore private messages from/via (one name per line)',
+    help: 'Private messages are never used to trigger an away notification when the sender\'s nick, or (for a hub "chatroom"/relay bot, e.g. an "OpChat" or "-Log-" channel, where the shared chat identity shows up separately from whoever actually typed the message) the chat/bot name, contains any of these substrings (case-insensitive).',
+    type: 'list',
+    item_type: 'string',
+    default_value: [],
+  }, {
     key: 'include_message_text',
     title: 'Include the message text in the notification',
     help: "Disable this if you don't want message contents leaving your machine towards the Gotify server (only the sender's name/hub will be sent instead)",
@@ -89,6 +104,29 @@ const SettingDefinitions = [
     min: 0,
     max: 300,
     default_value: 15,
+  }, {
+    key: 'mention_exclude_patterns',
+    title: 'Ignore mentions in messages containing (one pattern per line)',
+    help: 'Hub chat messages containing any of these substrings (case-insensitive) will never trigger a mention notification, even if your nick appears in them. Useful for known-noisy bot/log lines, e.g. "[ FAILED AUTHENTICATION ]".',
+    type: 'list',
+    item_type: 'string',
+    default_value: [],
+  }, {
+    key: 'mention_rate_limit_count',
+    title: 'Max mention notifications per hub within the time window below',
+    help: 'Caps how many mention notifications can be sent for a single hub within the rolling time window below, as a safety net against repeated/spammy messages you haven\'t explicitly excluded above. Set to 0 to disable (no limit).',
+    type: 'number',
+    min: 0,
+    max: 100,
+    default_value: 0,
+  }, {
+    key: 'mention_rate_limit_window_minutes',
+    title: 'Mention rate limit time window (minutes)',
+    help: 'The rolling time window the setting above counts notifications within, e.g. 60 for "at most N per hour". Only used when the setting above is greater than 0.',
+    type: 'number',
+    min: 1,
+    max: 1440,
+    default_value: 60,
   }
 ];
 
@@ -129,6 +167,22 @@ const containsMention = (text, nick) => {
   return false;
 };
 
+// Case-insensitive "does any configured pattern occur in this text" check,
+// used for both the hub-mention exclude list and the PM sender/chatroom
+// exclude list below. Deliberately a plain substring match (not word-
+// bounded like containsMention) since these patterns are user-supplied
+// nicks/bot-names/log snippets, not necessarily whole words.
+const matchesAnyPattern = (haystack, patterns) => {
+  if (!haystack || !Array.isArray(patterns) || patterns.length === 0) {
+    return false;
+  }
+
+  const lowerHaystack = haystack.toLowerCase();
+  return patterns.some(
+    (pattern) => typeof pattern === 'string' && pattern.length > 0 && lowerHaystack.includes(pattern.toLowerCase())
+  );
+};
+
 module.exports = function (socket, extension) {
   const settings = SettingsManager(socket, {
     extensionName: extension.name,
@@ -159,6 +213,12 @@ module.exports = function (socket, extension) {
   // used for the post-join mention grace period (catches hub welcome-bot
   // messages, including on NMDC hubs where there's no "bot" flag at all).
   const hubConnectedAt = new Map();
+
+  // hubId -> array of timestamps (ms) of mention notifications actually sent
+  // for that hub, used to enforce the optional rate limit below (a safety
+  // net against repeated/spammy messages, e.g. a hub bot logging failed
+  // login attempts, that weren't explicitly excluded by pattern).
+  const hubMentionNotifyTimes = new Map();
 
   const updateHubInfo = (hub) => {
     if (!hub || hub.id === undefined) {
@@ -284,6 +344,17 @@ module.exports = function (socket, extension) {
       return;
     }
 
+    const ignoredSenderPatterns = settings.getValue('ignore_pm_senders');
+    if (
+      matchesAnyPattern(message.from.nick, ignoredSenderPatterns)
+      // For a hub "chatroom"/relay bot (e.g. an OpChat-style "-Log-"
+      // channel), the API reports the shared chat identity via "to" rather
+      // than "from" (the individual poster), so check that too.
+      || matchesAnyPattern(message.to && message.to.nick, ignoredSenderPatterns)
+    ) {
+      return;
+    }
+
     const nick = message.from.nick || 'Unknown user';
     const includeText = settings.getValue('include_message_text');
 
@@ -313,6 +384,13 @@ module.exports = function (socket, extension) {
       return;
     }
 
+    const excludePatterns = settings.getValue('mention_exclude_patterns');
+    if (matchesAnyPattern(message.text, excludePatterns)) {
+      // Message matches a user-configured exclude pattern (e.g. a noisy
+      // bot/log line) - never notify for it, regardless of nick mentions
+      return;
+    }
+
     if (settings.getValue('ignore_bot_mentions') && Array.isArray(message.from.flags) && message.from.flags.includes('bot')) {
       // ADC hubs flag bot users explicitly (e.g. hub welcome/stats bots)
       return;
@@ -336,6 +414,23 @@ module.exports = function (socket, extension) {
 
     if (!containsMention(message.text, hubInfo.nick)) {
       return;
+    }
+
+    const rateLimitCount = settings.getValue('mention_rate_limit_count');
+    if (rateLimitCount > 0) {
+      const windowMs = settings.getValue('mention_rate_limit_window_minutes') * 60 * 1000;
+      const now = Date.now();
+      const recentTimes = (hubMentionNotifyTimes.get(hubId) || []).filter((t) => now - t < windowMs);
+
+      if (recentTimes.length >= rateLimitCount) {
+        // Already hit the cap for this hub within the time window - drop
+        // this one silently rather than flooding the Gotify server too
+        hubMentionNotifyTimes.set(hubId, recentTimes);
+        return;
+      }
+
+      recentTimes.push(now);
+      hubMentionNotifyTimes.set(hubId, recentTimes);
     }
 
     const fromNick = message.from.nick || 'Unknown user';
@@ -379,6 +474,7 @@ module.exports = function (socket, extension) {
       if (hub && hub.id !== undefined) {
         hubInfoById.delete(hub.id);
         hubConnectedAt.delete(hub.id);
+        hubMentionNotifyTimes.delete(hub.id);
       }
     });
 
